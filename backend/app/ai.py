@@ -63,7 +63,9 @@ _model_cache: dict[str, Any] = {"at": 0.0, "ids": []}
 _bad_models: dict[str, float] = {}
 _cooldowns: dict[str, float] = {}
 _reply_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-CACHE_TTL = float(os.getenv("AI_CACHE_TTL", "900"))
+# 0 (the default) means every message is generated again by a live model, so a
+# reply is never a stored or recycled answer. Raise it only to spare a free quota.
+CACHE_TTL = float(os.getenv("AI_CACHE_TTL", "0"))
 
 
 class AIError(RuntimeError):
@@ -283,45 +285,107 @@ LANES = (
     ("groq", _groq),
 )
 
+# Rolling health per lane: the service that answered fastest most recently is
+# tried first, so one slow provider cannot delay every reply.
+_lane_stats: dict[str, dict[str, float]] = {}
+
+
+def _record(name: str, ok: bool, latency: float) -> None:
+    stats = _lane_stats.setdefault(name, {})
+    if ok:
+        stats["ok_at"] = time.monotonic()
+        stats["latency"] = round(latency, 2)
+    else:
+        stats["failed_at"] = time.monotonic()
+
+
+def _usable_lanes() -> list[tuple[str, Any]]:
+    usable = [(n, f) for n, f in LANES if (n != "groq" or groq_key()) and not _hot(n)]
+
+    def rank(item: tuple[str, Any]) -> tuple[int, float]:
+        stats = _lane_stats.get(item[0]) or {}
+        fresh = stats.get("ok_at", 0.0) > time.monotonic() - 600
+        return (0 if fresh else 1, stats.get("latency", 30.0))
+
+    return sorted(usable, key=rank)
+
+
+async def _race(messages: list[dict[str, str]], temperature: float, allow_wait: bool) -> tuple[dict[str, Any] | None, list[str]]:
+    """Ask the healthiest lane first, hedged by the next one when it is slow.
+
+    Free tiers are uneven: one service can stall for 20 s while another answers
+    in 2 s. Starting the next lane after AI_HEDGE_DELAY seconds keeps replies
+    quick, and only a real provider reply is ever returned - nothing is invented.
+    """
+    errors: list[str] = []
+    queue = _usable_lanes()
+    if not queue:
+        return None, errors
+
+    hedge = float(os.getenv("AI_HEDGE_DELAY", "6"))
+    deadline = time.monotonic() + (MAX_WAIT if allow_wait else TIMEOUT)
+    running: dict[asyncio.Task, tuple[str, float]] = {}
+
+    def launch() -> None:
+        name, lane = queue.pop(0)
+        running[asyncio.create_task(lane(messages, temperature))] = (name, time.monotonic())
+        log.info("AI lane start: %s", name)
+
+    launch()
+    while running:
+        remaining = max(deadline - time.monotonic(), 0.0)
+        budget = min(hedge, remaining) if queue else remaining
+        done, _ = await asyncio.wait(
+            set(running), timeout=max(budget, 0.5), return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in done:
+            name, started = running.pop(task)
+            try:
+                result = task.result()
+            except AIError as exc:
+                errors.append(f"{name}: {exc}")
+                _record(name, False, time.monotonic() - started)
+                log.warning("AI lane failed (%s): %s", name, exc)
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                errors.append(f"{name}: {exc!r}")
+                _record(name, False, time.monotonic() - started)
+                log.warning("AI lane error (%s): %r", name, exc)
+            except asyncio.CancelledError:
+                pass
+            else:
+                _record(name, True, time.monotonic() - started)
+                for pending in running:
+                    pending.cancel()
+                return result, errors
+        if not done:
+            if queue:
+                launch()
+            elif time.monotonic() >= deadline:
+                break
+    for pending in running:
+        pending.cancel()
+    return None, errors
+
 
 async def complete(messages: list[dict[str, str]], temperature: float = 0.7, allow_wait: bool = True) -> dict[str, Any]:
     """Ask the first healthy provider that answers. Returns {content, provider, model}.
 
-    Free tiers throttle, so a short cooldown is waited out (up to AI_MAX_WAIT)
-    instead of failing the user's message. Identical prompts are served from a
-    short-lived cache so the free allowance is spent on new questions.
+    Every reply comes from a live model call - no canned text and, by default,
+    no cache. Free tiers throttle, so a short cooldown is waited out instead of
+    failing the user's message. If every lane fails, AIError is raised so the
+    API reports the outage rather than inventing an answer.
     """
     cache_key = hashlib.sha256(
         json.dumps({"m": messages, "t": temperature}, sort_keys=True).encode()
     ).hexdigest()
-    cached = _reply_cache.get(cache_key)
-    if cached and cached[0] > time.time():
-        return {**cached[1], "cached": True}
+    if CACHE_TTL > 0:
+        cached = _reply_cache.get(cache_key)
+        if cached and cached[0] > time.time():
+            return {**cached[1], "cached": True}
 
-    errors: list[str] = []
-    skipped: list[str] = []
+    result, errors = await _race(messages, temperature, allow_wait)
 
-    async def run_chain() -> dict[str, Any] | None:
-        errors.clear()
-        skipped.clear()
-        for name, lane in LANES:
-            if name == "groq" and not groq_key():
-                continue
-            if _hot(name):
-                skipped.append(name)
-                continue
-            try:
-                return await lane(messages, temperature)
-            except AIError as exc:
-                errors.append(f"{name}: {exc}")
-                log.warning("AI lane failed (%s): %s", name, exc)
-            except (httpx.HTTPError, ValueError, KeyError) as exc:
-                errors.append(f"{name}: {exc!r}")
-                log.warning("AI lane error (%s): %r", name, exc)
-        return None
-
-    result = await run_chain()
-    rounds = int(os.getenv("AI_WAIT_ROUNDS", "3")) if allow_wait else 0
+    rounds = int(os.getenv("AI_WAIT_ROUNDS", "2")) if allow_wait else 0
     for _ in range(rounds):
         if result is not None:
             break
@@ -334,17 +398,19 @@ async def complete(messages: list[dict[str, str]], temperature: float = 0.7, all
             break
         log.info("Waiting %.1fs for the free AI lane", soonest)
         await asyncio.sleep(soonest + 0.5)
-        result = await run_chain()
+        result, errors = await _race(messages, temperature, allow_wait)
 
     if result is not None:
-        if len(_reply_cache) > 300:
-            for key in [k for k, v in _reply_cache.items() if v[0] <= time.time()]:
-                _reply_cache.pop(key, None)
-        _reply_cache[cache_key] = (time.time() + CACHE_TTL, result)
+        if CACHE_TTL > 0:
+            if len(_reply_cache) > 300:
+                for key in [k for k, v in _reply_cache.items() if v[0] <= time.time()]:
+                    _reply_cache.pop(key, None)
+            _reply_cache[cache_key] = (time.time() + CACHE_TTL, result)
         return result
 
-    log.error("All AI providers failed. errors=%s skipped=%s", errors, skipped)
-    if skipped and not errors:
-        wait = min((_cooldowns[n] - time.monotonic()) for n in skipped)
+    cooling = [n for n, _ in LANES if _hot(n)]
+    log.error("All AI providers failed. errors=%s cooling=%s", errors, cooling)
+    if cooling and not errors:
+        wait = min(_cooldowns[n] - time.monotonic() for n in cooling)
         raise AIError(f"The free AI service is rate limited. Please try again in about {max(int(wait), 1)}s.")
     raise AIError("The free AI service is temporarily unavailable. Please try again in a moment.")
