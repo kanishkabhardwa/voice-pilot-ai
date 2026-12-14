@@ -1,16 +1,28 @@
 """AI provider layer for Voice Pilot AI.
 
-Default engine is Pollinations.AI, a genuinely free managed inference service
-that needs no account and no API key. Two keyless transports are tried, then an
-optional Groq override is used only when the operator sets GROQ_API_KEY.
+Every provider here is a live managed service. The default chain needs **no API
+key and no account**:
 
-No mock / canned answers are produced here: every reply comes from a live
-provider. If all providers fail, AIError is raised so the API can report it.
+1. ``llm7``               - llm7.io, OpenAI-compatible, keyless free tier.
+                            Model ids are discovered from ``/v1/models`` and
+                            cached, so the app keeps working when the service
+                            renames models.
+2. ``pollinations``       - text.pollinations.ai OpenAI-compatible endpoint
+                            (keyless, free tier is limited to 1 reply / 45 s
+                            per IP, so it is used as a fallback lane).
+3. ``pollinations-text``  - the plain-text GET transport of the same service.
+4. ``groq``               - optional; only when the operator sets GROQ_API_KEY.
+
+Rate-limited providers get a cooldown window, so one throttled service never
+blocks a reply. Nothing is mocked or canned: if every provider fails, AIError is
+raised and the API reports the outage instead of inventing an answer.
 """
 from __future__ import annotations
 
 import logging
 import os
+import re
+import time
 import urllib.parse
 from typing import Any
 
@@ -18,55 +30,175 @@ import httpx
 
 log = logging.getLogger("voicepilot.ai")
 
+LLM7_CHAT = "https://api.llm7.io/v1/chat/completions"
+LLM7_MODELS = "https://api.llm7.io/v1/models"
 POLLINATIONS_OPENAI = "https://text.pollinations.ai/openai"
 POLLINATIONS_TEXT = "https://text.pollinations.ai/"
 GROQ_CHAT = "https://api.groq.com/openai/v1/chat/completions"
 
-DEFAULT_MODEL = os.getenv("AI_MODEL", "openai")
-DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 TIMEOUT = float(os.getenv("AI_TIMEOUT", "60"))
+DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+# Ordered model preference for the keyless llm7 lane. First id that the live
+# catalogue actually offers wins; anything image/audio-ish is skipped.
+LLM7_PREFERENCE = [
+    "gpt-oss:120b",
+    "gpt-oss:20b",
+    "gpt-5.6-luna",
+    "gpt-6-luna",
+    "gemini-3.6-flash",
+    "gemini-3-flash",
+    "deepseek-v4-flash:0731",
+    "deepseek-v4-flash-0731-fast",
+    "llama-4-maverick",
+    "mistral-Nemo-Instruct-2407",
+]
+_SKIP_MODEL_TOKENS = ("image", "banana", "vision-encoder", "whisper", "tts", "embed", "moderation", "codex/")
+
+_model_cache: dict[str, Any] = {"at": 0.0, "ids": []}
+_bad_models: dict[str, float] = {}
+_cooldowns: dict[str, float] = {}
 
 
 class AIError(RuntimeError):
     """Raised when no AI provider could answer."""
 
 
-def _pollinations_model() -> str:
-    return os.getenv("AI_MODEL", DEFAULT_MODEL).strip() or DEFAULT_MODEL
+# --------------------------------------------------------------------------- #
+# cooldown helpers
+# --------------------------------------------------------------------------- #
+def _cool(provider: str, seconds: float) -> None:
+    _cooldowns[provider] = time.monotonic() + max(seconds, 1.0)
+
+
+def _hot(provider: str) -> bool:
+    return _cooldowns.get(provider, 0.0) > time.monotonic()
+
+
+def _retry_after(text: str, default: float) -> float:
+    match = re.search(r"(?:retry after|try again in)\D{0,12}(\d+(?:\.\d+)?)\s*s", text, re.I)
+    return float(match.group(1)) if match else default
 
 
 def groq_key() -> str:
     return (os.getenv("GROQ_API_KEY") or "").strip()
 
 
+# --------------------------------------------------------------------------- #
+# status (no network access - safe for /api/health)
+# --------------------------------------------------------------------------- #
 def provider_status() -> dict[str, Any]:
-    """Describe the configured engine without touching the network."""
-    key = groq_key()
+    configured = (os.getenv("AI_MODEL") or "").strip()
+    model = configured or (_model_cache["ids"][0] if _model_cache["ids"] else LLM7_PREFERENCE[0])
+    fallbacks = ["pollinations", "pollinations-text"] + (["groq"] if groq_key() else [])
     return {
         "keyless": True,
         "primary": {
-            "id": "pollinations",
-            "label": "Pollinations.AI",
-            "model": _pollinations_model(),
+            "id": "llm7",
+            "label": "llm7.io (free, keyless)",
+            "model": model,
             "free": True,
             "requires_api_key": False,
         },
-        "fallbacks": ["pollinations-text"] + (["groq"] if key else []),
-        "groq_configured": bool(key),
+        "fallbacks": fallbacks,
+        "cooldowns": {k: round(max(0.0, v - time.monotonic()), 1) for k, v in _cooldowns.items()},
+        "groq_configured": bool(groq_key()),
         "ready": True,
     }
 
 
+# --------------------------------------------------------------------------- #
+# llm7 lane
+# --------------------------------------------------------------------------- #
+async def _llm7_candidates(client: httpx.AsyncClient) -> list[str]:
+    """Live model catalogue (cached 10 min) with the preference order applied."""
+    configured = (os.getenv("AI_MODEL") or "").strip()
+    if configured and configured.lower() not in {"openai", "auto", "default"}:
+        return [configured]
+
+    if time.time() - _model_cache["at"] > 600:
+        try:
+            res = await client.get(LLM7_MODELS, headers={"Accept": "application/json"})
+            if res.status_code == 200:
+                ids = [m.get("id") for m in res.json().get("data", []) if isinstance(m, dict)]
+                ids = [i for i in ids if i and not any(t in i.lower() for t in _SKIP_MODEL_TOKENS)]
+                _model_cache.update(at=time.time(), ids=ids)
+                log.info("llm7 catalogue refreshed: %s models", len(ids))
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("llm7 catalogue unavailable: %s", exc)
+
+    live = _model_cache["ids"]
+    ordered = [m for m in LLM7_PREFERENCE if m in live]
+    ordered += [m for m in live if m not in ordered]
+    if not ordered:
+        ordered = list(LLM7_PREFERENCE)
+    now = time.monotonic()
+    return [m for m in ordered if _bad_models.get(m, 0.0) < now][:6]
+
+
+async def _llm7(messages: list[dict[str, str]], temperature: float) -> dict[str, Any]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    token = (os.getenv("LLM7_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        candidates = await _llm7_candidates(client)
+        last = "no candidate model"
+        for model in candidates:
+            payload = {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "stream": False,
+            }
+            try:
+                res = await client.post(LLM7_CHAT, json=payload, headers=headers)
+            except httpx.HTTPError as exc:
+                last = f"{model}: {exc}"
+                continue
+
+            if res.status_code == 200:
+                data = res.json()
+                choice = (data.get("choices") or [{}])[0]
+                message = choice.get("message") or {}
+                content = (message.get("content") or message.get("reasoning_content") or "").strip()
+                if content:
+                    _model_cache["ids"] = [model] + [m for m in _model_cache["ids"] if m != model]
+                    return {"content": content, "provider": "llm7", "model": data.get("model") or model}
+                last = f"{model}: empty reply"
+                _bad_models[model] = time.monotonic() + 300
+                continue
+
+            body = res.text[:300]
+            if res.status_code in (400, 404):
+                last = f"{model}: HTTP {res.status_code} {body}"
+                _bad_models[model] = time.monotonic() + 900
+                continue
+            if res.status_code in (401, 403):
+                raise AIError(f"llm7 HTTP {res.status_code}: {body}")
+            if res.status_code == 429:
+                _cool("llm7", _retry_after(body, 20))
+                raise AIError(f"llm7 rate limited: {body}")
+            last = f"{model}: HTTP {res.status_code} {body}"
+
+    raise AIError(f"llm7 failed ({last})")
+
+
+# --------------------------------------------------------------------------- #
+# pollinations lanes
+# --------------------------------------------------------------------------- #
+def _pollinations_model() -> str:
+    model = (os.getenv("AI_MODEL") or "").strip()
+    return model if model and model.lower() not in {"auto", "default"} else "openai"
+
+
 def _flatten(messages: list[dict[str, str]]) -> tuple[str, str]:
-    """Turn a chat transcript into (system_prompt, single user prompt)."""
     system = "\n".join(m["content"] for m in messages if m["role"] == "system")
     turns = [m for m in messages if m["role"] != "system"]
     if len(turns) <= 1:
         return system, (turns[0]["content"] if turns else "")
-    lines = []
-    for m in turns:
-        who = "User" if m["role"] == "user" else "Assistant"
-        lines.append(f"{who}: {m['content']}")
+    lines = [f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}" for m in turns]
     lines.append("Assistant:")
     return system, "\n\n".join(lines)
 
@@ -80,14 +212,17 @@ async def _pollinations_openai(messages: list[dict[str, str]], temperature: floa
     }
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         res = await client.post(POLLINATIONS_OPENAI, json=payload, headers={"Accept": "application/json"})
-    if res.status_code != 200:
-        raise AIError(f"pollinations-openai HTTP {res.status_code}: {res.text[:200]}")
-    data = res.json()
-    content = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
-    content = content.strip()
-    if not content:
-        raise AIError("pollinations-openai returned an empty reply")
-    return {"content": content, "provider": "pollinations", "model": data.get("model") or _pollinations_model()}
+    if res.status_code == 200:
+        data = res.json()
+        content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+        if content:
+            return {"content": content, "provider": "pollinations", "model": data.get("model") or _pollinations_model()}
+        raise AIError("pollinations returned an empty reply")
+    body = res.text[:300]
+    if res.status_code in (402, 429):
+        _cool("pollinations", _retry_after(body, 45))
+        raise AIError(f"pollinations rate limited: {body}")
+    raise AIError(f"pollinations HTTP {res.status_code}: {body}")
 
 
 async def _pollinations_text(messages: list[dict[str, str]], temperature: float) -> dict[str, Any]:
@@ -98,46 +233,73 @@ async def _pollinations_text(messages: list[dict[str, str]], temperature: float)
     url = POLLINATIONS_TEXT + urllib.parse.quote(prompt[:3500], safe="") + "?" + urllib.parse.urlencode(query)
     async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True) as client:
         res = await client.get(url, headers={"Accept": "text/plain"})
-    if res.status_code != 200:
-        raise AIError(f"pollinations-text HTTP {res.status_code}: {res.text[:200]}")
-    content = (res.text or "").strip()
-    if not content or content.startswith("<!DOCTYPE") or content.startswith("<html"):
+    if res.status_code == 200:
+        content = (res.text or "").strip()
+        if content and not content.startswith(("<!DOCTYPE", "<html")):
+            return {"content": content, "provider": "pollinations-text", "model": _pollinations_model()}
         raise AIError("pollinations-text returned no usable text")
-    return {"content": content, "provider": "pollinations-text", "model": _pollinations_model()}
+    body = res.text[:300]
+    if res.status_code in (402, 429):
+        _cool("pollinations-text", _retry_after(body, 45))
+        raise AIError(f"pollinations-text rate limited: {body}")
+    raise AIError(f"pollinations-text HTTP {res.status_code}: {body}")
 
 
+# --------------------------------------------------------------------------- #
+# optional groq lane
+# --------------------------------------------------------------------------- #
 async def _groq(messages: list[dict[str, str]], temperature: float) -> dict[str, Any]:
     key = groq_key()
     if not key:
         raise AIError("groq not configured")
-    payload = {"model": os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL), "messages": messages, "temperature": temperature}
+    payload = {"model": DEFAULT_GROQ_MODEL, "messages": messages, "temperature": temperature}
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         res = await client.post(GROQ_CHAT, json=payload, headers={"Authorization": f"Bearer {key}"})
-    if res.status_code != 200:
-        raise AIError(f"groq HTTP {res.status_code}: {res.text[:200]}")
-    data = res.json()
-    content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
-    if not content:
+    if res.status_code == 200:
+        data = res.json()
+        content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+        if content:
+            return {"content": content, "provider": "groq", "model": data.get("model") or DEFAULT_GROQ_MODEL}
         raise AIError("groq returned an empty reply")
-    return {"content": content, "provider": "groq", "model": data.get("model") or payload["model"]}
+    body = res.text[:200]
+    if res.status_code == 429:
+        _cool("groq", _retry_after(body, 30))
+    raise AIError(f"groq HTTP {res.status_code}: {body}")
+
+
+# --------------------------------------------------------------------------- #
+# public entry point
+# --------------------------------------------------------------------------- #
+LANES = (
+    ("llm7", _llm7),
+    ("pollinations", _pollinations_openai),
+    ("pollinations-text", _pollinations_text),
+    ("groq", _groq),
+)
 
 
 async def complete(messages: list[dict[str, str]], temperature: float = 0.7) -> dict[str, Any]:
-    """Ask the first provider that works. Returns {content, provider, model}."""
-    chain = [_pollinations_openai, _pollinations_text]
-    if groq_key():
-        chain.append(_groq)
-
+    """Ask the first healthy provider that answers. Returns {content, provider, model}."""
     errors: list[str] = []
-    for attempt in chain:
-        for retry in range(2):
-            try:
-                return await attempt(messages, temperature)
-            except (httpx.HTTPError, AIError, ValueError, KeyError) as exc:
-                msg = str(exc) or exc.__class__.__name__
-                errors.append(f"{attempt.__name__}: {msg}")
-                log.warning("AI attempt failed (%s, try %s): %s", attempt.__name__, retry + 1, msg)
-                if retry == 0 and "HTTP 5" not in msg:
-                    break
-    log.error("All AI providers failed: %s", " | ".join(errors[-6:]))
+    skipped: list[str] = []
+
+    for name, lane in LANES:
+        if name == "groq" and not groq_key():
+            continue
+        if _hot(name):
+            skipped.append(f"{name} (cooling down)")
+            continue
+        try:
+            return await lane(messages, temperature)
+        except AIError as exc:
+            errors.append(f"{name}: {exc}")
+            log.warning("AI lane failed (%s): %s", name, exc)
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            errors.append(f"{name}: {exc!r}")
+            log.warning("AI lane error (%s): %r", name, exc)
+
+    log.error("All AI providers failed. errors=%s skipped=%s", errors, skipped)
+    if skipped and not errors:
+        wait = min((_cooldowns.get(n.split()[0], 0.0) - time.monotonic()) for n in skipped)
+        raise AIError(f"The free AI service is rate limited. Please try again in about {max(int(wait), 1)}s.")
     raise AIError("The free AI service is temporarily unavailable. Please try again in a moment.")

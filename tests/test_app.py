@@ -5,6 +5,7 @@ Run with:  python -m pytest -q
 """
 import os
 import tempfile
+import uuid
 
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="vp-test-")
 os.environ.pop("GROQ_API_KEY", None)
@@ -13,11 +14,12 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from backend.app.main import app  # noqa: E402
 
-CREDS = {"name": "Test Pilot", "email": "pilot@example.com", "password": "secret123"}
+LIVE_PROVIDERS = {"llm7", "pollinations", "pollinations-text", "groq"}
 
 
 def auth_headers(client):
-    res = client.post("/api/auth/register", json=CREDS)
+    creds = {"name": "Test Pilot", "email": f"pilot-{uuid.uuid4().hex[:10]}@example.com", "password": "secret123"}
+    res = client.post("/api/auth/register", json=creds)
     assert res.status_code == 200, res.text
     token = res.json()["token"]
     return {"Authorization": f"Bearer {token}"}
@@ -29,7 +31,7 @@ def test_health_reports_keyless_engine():
         assert res.status_code == 200
         data = res.json()
         assert data["status"] == "ok"
-        assert data["ai"]["primary"]["id"] == "pollinations"
+        assert data["ai"]["primary"]["id"] == "llm7"
         assert data["ai"]["primary"]["requires_api_key"] is False
 
 
@@ -47,8 +49,7 @@ def test_full_user_journey_with_real_ai():
         assert res.status_code == 200, res.text
         reply = res.json()
         assert reply["content"].strip()
-        assert reply["provider"] in {"pollinations", "pollinations-text", "groq"}
-        assert "fallback" not in reply["content"].lower() or "fallback" in reply["content"].lower()  # content is free text
+        assert reply["provider"] in LIVE_PROVIDERS
         conv_id = reply["conversation_id"]
 
         # conversation persisted with both turns
@@ -99,7 +100,7 @@ def test_ai_probe_endpoint():
         assert res.status_code == 200, res.text
         body = res.json()
         assert body["content"].strip()
-        assert body["provider"] in {"pollinations", "pollinations-text", "groq"}
+        assert body["provider"] in LIVE_PROVIDERS
 
 
 def test_spa_shell_is_served_when_built():
