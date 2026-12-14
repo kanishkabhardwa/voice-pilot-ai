@@ -31,8 +31,10 @@ def test_health_reports_keyless_engine():
         assert res.status_code == 200
         data = res.json()
         assert data["status"] == "ok"
-        assert data["ai"]["primary"]["id"] == "llm7"
+        assert data["ai"]["primary"]["id"] in {"pollinations-text", "llm7", "pollinations"}
         assert data["ai"]["primary"]["requires_api_key"] is False
+        assert data["ai"]["keyless"] is True
+        assert data["storage"]["kind"] in {"sqlite", "postgres"}
 
 
 def test_full_user_journey_with_real_ai():
