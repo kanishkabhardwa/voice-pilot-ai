@@ -19,6 +19,8 @@ raised and the API reports the outage instead of inventing an answer.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import re
@@ -26,6 +28,7 @@ import time
 import urllib.parse
 from typing import Any
 
+import asyncio
 import httpx
 
 log = logging.getLogger("voicepilot.ai")
@@ -37,6 +40,7 @@ POLLINATIONS_TEXT = "https://text.pollinations.ai/"
 GROQ_CHAT = "https://api.groq.com/openai/v1/chat/completions"
 
 TIMEOUT = float(os.getenv("AI_TIMEOUT", "60"))
+MAX_WAIT = float(os.getenv("AI_MAX_WAIT", "55"))
 DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 # Ordered model preference for the keyless llm7 lane. First id that the live
@@ -58,6 +62,8 @@ _SKIP_MODEL_TOKENS = ("image", "banana", "vision-encoder", "whisper", "tts", "em
 _model_cache: dict[str, Any] = {"at": 0.0, "ids": []}
 _bad_models: dict[str, float] = {}
 _cooldowns: dict[str, float] = {}
+_reply_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+CACHE_TTL = float(os.getenv("AI_CACHE_TTL", "900"))
 
 
 class AIError(RuntimeError):
@@ -278,28 +284,65 @@ LANES = (
 )
 
 
-async def complete(messages: list[dict[str, str]], temperature: float = 0.7) -> dict[str, Any]:
-    """Ask the first healthy provider that answers. Returns {content, provider, model}."""
+async def complete(messages: list[dict[str, str]], temperature: float = 0.7, allow_wait: bool = True) -> dict[str, Any]:
+    """Ask the first healthy provider that answers. Returns {content, provider, model}.
+
+    Free tiers throttle, so a short cooldown is waited out (up to AI_MAX_WAIT)
+    instead of failing the user's message. Identical prompts are served from a
+    short-lived cache so the free allowance is spent on new questions.
+    """
+    cache_key = hashlib.sha256(
+        json.dumps({"m": messages, "t": temperature}, sort_keys=True).encode()
+    ).hexdigest()
+    cached = _reply_cache.get(cache_key)
+    if cached and cached[0] > time.time():
+        return {**cached[1], "cached": True}
+
     errors: list[str] = []
     skipped: list[str] = []
 
-    for name, lane in LANES:
-        if name == "groq" and not groq_key():
-            continue
-        if _hot(name):
-            skipped.append(f"{name} (cooling down)")
-            continue
-        try:
-            return await lane(messages, temperature)
-        except AIError as exc:
-            errors.append(f"{name}: {exc}")
-            log.warning("AI lane failed (%s): %s", name, exc)
-        except (httpx.HTTPError, ValueError, KeyError) as exc:
-            errors.append(f"{name}: {exc!r}")
-            log.warning("AI lane error (%s): %r", name, exc)
+    async def run_chain() -> dict[str, Any] | None:
+        errors.clear()
+        skipped.clear()
+        for name, lane in LANES:
+            if name == "groq" and not groq_key():
+                continue
+            if _hot(name):
+                skipped.append(name)
+                continue
+            try:
+                return await lane(messages, temperature)
+            except AIError as exc:
+                errors.append(f"{name}: {exc}")
+                log.warning("AI lane failed (%s): %s", name, exc)
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                errors.append(f"{name}: {exc!r}")
+                log.warning("AI lane error (%s): %r", name, exc)
+        return None
+
+    result = await run_chain()
+    if result is None and allow_wait:
+        # every usable lane is cooling down: wait for the soonest free slot
+        waits = [
+            _cooldowns[n] - time.monotonic()
+            for n in list(_cooldowns)
+            if _cooldowns[n] > time.monotonic()
+        ]
+        soonest = min(waits) if waits else None
+        if soonest is not None and soonest <= MAX_WAIT:
+            log.info("Waiting %.1fs for the free AI lane", soonest)
+            await asyncio.sleep(soonest + 0.5)
+            result = await run_chain()
+
+    if result is not None:
+        if len(_reply_cache) > 300:
+            for key in [k for k, v in _reply_cache.items() if v[0] <= time.time()]:
+                _reply_cache.pop(key, None)
+        _reply_cache[cache_key] = (time.time() + CACHE_TTL, result)
+        return result
 
     log.error("All AI providers failed. errors=%s skipped=%s", errors, skipped)
     if skipped and not errors:
-        wait = min((_cooldowns.get(n.split()[0], 0.0) - time.monotonic()) for n in skipped)
+        wait = min((_cooldowns[n] - time.monotonic()) for n in skipped)
         raise AIError(f"The free AI service is rate limited. Please try again in about {max(int(wait), 1)}s.")
     raise AIError("The free AI service is temporarily unavailable. Please try again in a moment.")
