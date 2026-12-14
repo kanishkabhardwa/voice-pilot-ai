@@ -434,6 +434,7 @@ async def unhandled(request: Request, exc: Exception):
     return JSONResponse({"detail": "Internal server error"}, status_code=500)
 
 
+@app.websocket("/api/ws/chat")
 @app.websocket("/ws/chat")
 async def ws_chat(ws: WebSocket):
     token = ws.query_params.get("token", "")

@@ -57,7 +57,7 @@ function askSocket(payload, timeoutMs = 90000) {
     )
     try {
       const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-      socket = new WebSocket(`${proto}://${location.host}/ws/chat?token=${encodeURIComponent(getToken() || '')}`)
+      socket = new WebSocket(`${proto}://${location.host}/api/ws/chat?token=${encodeURIComponent(getToken() || '')}`)
     } catch {
       return finish(reject, Object.assign(new Error('Live connection unavailable.'), { connection: true }))
     }
