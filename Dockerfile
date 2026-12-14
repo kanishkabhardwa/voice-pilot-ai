@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- frontend build -------------------------------------------------------
-FROM node:24-alpine AS frontend
+FROM node:26-alpine AS frontend
 RUN echo "os-refresh 2026-12-14" && apk upgrade --no-cache
 WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./
