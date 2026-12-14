@@ -321,18 +321,21 @@ async def complete(messages: list[dict[str, str]], temperature: float = 0.7, all
         return None
 
     result = await run_chain()
-    if result is None and allow_wait:
+    if not allow_wait:
+        rounds = 0
+    for _ in range(rounds):
+        if result is not None:
+            break
         # every usable lane is cooling down: wait for the soonest free slot
-        waits = [
-            _cooldowns[n] - time.monotonic()
-            for n in list(_cooldowns)
-            if _cooldowns[n] > time.monotonic()
-        ]
-        soonest = min(waits) if waits else None
-        if soonest is not None and soonest <= MAX_WAIT:
-            log.info("Waiting %.1fs for the free AI lane", soonest)
-            await asyncio.sleep(soonest + 0.5)
-            result = await run_chain()
+        waits = [v - time.monotonic() for v in list(_cooldowns.values()) if v > time.monotonic()]
+        if not waits:
+            break
+        soonest = min(waits)
+        if soonest > MAX_WAIT:
+            break
+        log.info("Waiting %.1fs for the free AI lane", soonest)
+        await asyncio.sleep(soonest + 0.5)
+        result = await run_chain()
 
     if result is not None:
         if len(_reply_cache) > 300:
