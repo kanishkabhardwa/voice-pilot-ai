@@ -41,7 +41,26 @@ if not key_file.exists():
         pass
 SECRET = os.getenv("SECRET_KEY") or key_file.read_text().strip()
 
-engine = create_engine(f"sqlite:///{DATA / 'voicepilot.db'}", connect_args={"check_same_thread": False})
+def _make_engine():
+    """SQLite by default: free, zero-config and needs no AppJet disk.
+
+    Set DATABASE_URL to a free hosted Postgres (Supabase / Neon free tier) when
+    accounts and history must survive a redeploy. No paid plan is required for
+    either option.
+    """
+    url = (os.getenv("DATABASE_URL") or "").strip()
+    if not url:
+        return create_engine(f"sqlite:///{DATA / 'voicepilot.db'}", connect_args={"check_same_thread": False}), "sqlite"
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            url = "postgresql+pg8000://" + url[len(prefix):]
+            break
+    if url.startswith("sqlite"):
+        return create_engine(url, connect_args={"check_same_thread": False}), "sqlite"
+    return create_engine(url, pool_pre_ping=True, pool_recycle=300), "postgres"
+
+
+engine, STORAGE_KIND = _make_engine()
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 Base = declarative_base()
 now = lambda: dt.datetime.now(dt.timezone.utc)
@@ -137,10 +156,13 @@ def get_db():
 
 
 def user_from_token(db, token: str):
+    """Resolve a bearer token to its user, requiring the live server-side session
+    to belong to that same user (a revoked session can never be replayed)."""
     try:
         payload = jwt.decode(token, SECRET, algorithms=["HS256"])
-        if db.get(UserSession, payload["jti"]):
-            return db.get(User, int(payload["sub"]))
+        session = db.get(UserSession, payload["jti"])
+        if session and str(session.user_id) == str(payload["sub"]):
+            return db.get(User, session.user_id)
     except Exception:
         pass
     return None
@@ -215,7 +237,13 @@ api = APIRouter(prefix="/api")
 
 @api.get("/health")
 def health():
-    return {"status": "ok", "ai": provider_status(), "groq_configured": provider_status()["groq_configured"]}
+    ai = provider_status()
+    return {
+        "status": "ok",
+        "ai": ai,
+        "groq_configured": ai["groq_configured"],
+        "storage": {"kind": STORAGE_KIND, "durable_across_redeploys": STORAGE_KIND != "sqlite"},
+    }
 
 
 @api.get("/ai/status")
