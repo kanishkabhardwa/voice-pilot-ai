@@ -9,6 +9,11 @@ import uuid
 
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="vp-test-")
 os.environ.pop("GROQ_API_KEY", None)
+# Free lanes are shared per IP, so allow the app to wait out a short throttle
+# exactly as it does for a real user instead of failing the assertion.
+os.environ.setdefault("AI_MAX_WAIT", "90")
+os.environ.setdefault("AI_WAIT_ROUNDS", "3")
+os.environ.setdefault("AI_HEDGE_DELAY", "4")
 
 from fastapi.testclient import TestClient  # noqa: E402
 

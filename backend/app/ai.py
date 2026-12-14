@@ -216,6 +216,10 @@ async def _llm7(messages: list[dict[str, str]], temperature: float) -> dict[str,
             if res.status_code == 429:
                 _cool("llm7", _retry_after(body, 20))
                 raise AIError(f"llm7 rate limited: {body}")
+            if res.status_code == 503:
+                # overloaded / quota exhausted: honour the provider's retry hint
+                _cool("llm7", _retry_after(body, 30))
+                raise AIError(f"llm7 unavailable: {body}")
             last = f"{model}: HTTP {res.status_code} {body}"
 
     raise AIError(f"llm7 failed ({last})")
@@ -255,7 +259,7 @@ async def _pollinations_openai(messages: list[dict[str, str]], temperature: floa
             return {"content": content, "provider": "pollinations", "model": data.get("model") or _pollinations_model()}
         raise AIError("pollinations returned an empty reply")
     body = res.text[:300]
-    if res.status_code in (402, 429):
+    if res.status_code in (402, 429, 503):
         _cool("pollinations", _retry_after(body, 45))
         raise AIError(f"pollinations rate limited: {body}")
     raise AIError(f"pollinations HTTP {res.status_code}: {body}")
@@ -275,7 +279,7 @@ async def _pollinations_text(messages: list[dict[str, str]], temperature: float)
             return {"content": content, "provider": "pollinations-text", "model": _pollinations_model()}
         raise AIError("pollinations-text returned no usable text")
     body = res.text[:300]
-    if res.status_code in (402, 429):
+    if res.status_code in (402, 429, 503):
         _cool("pollinations-text", _retry_after(body, 45))
         raise AIError(f"pollinations-text rate limited: {body}")
     raise AIError(f"pollinations-text HTTP {res.status_code}: {body}")
@@ -420,7 +424,7 @@ async def complete(messages: list[dict[str, str]], temperature: float = 0.7, all
 
     result, errors = await _race(messages, temperature, allow_wait)
 
-    rounds = int(os.getenv("AI_WAIT_ROUNDS", "2")) if allow_wait else 0
+    rounds = int(os.getenv("AI_WAIT_ROUNDS", "3")) if allow_wait else 0
     for _ in range(rounds):
         if result is not None:
             break
