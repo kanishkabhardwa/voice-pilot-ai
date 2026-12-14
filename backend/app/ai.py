@@ -3,19 +3,22 @@
 Every provider here is a live managed service. The default chain needs **no API
 key and no account**:
 
-1. ``llm7``               - llm7.io, OpenAI-compatible, keyless free tier.
+1. ``pollinations-text``  - text.pollinations.ai plain-text GET transport: the
+                            fastest keyless lane and the default first choice.
+2. ``llm7``               - llm7.io, OpenAI-compatible, keyless free tier.
                             Model ids are discovered from ``/v1/models`` and
                             cached, so the app keeps working when the service
                             renames models.
-2. ``pollinations``       - text.pollinations.ai OpenAI-compatible endpoint
-                            (keyless, free tier is limited to 1 reply / 45 s
-                            per IP, so it is used as a fallback lane).
-3. ``pollinations-text``  - the plain-text GET transport of the same service.
+3. ``pollinations``       - text.pollinations.ai OpenAI-compatible endpoint
+                            (keyless; its free tier allows 1 reply / 45 s per
+                            IP, so it is a fallback lane).
 4. ``groq``               - optional; only when the operator sets GROQ_API_KEY.
 
-Rate-limited providers get a cooldown window, so one throttled service never
-blocks a reply. Nothing is mocked or canned: if every provider fails, AIError is
-raised and the API reports the outage instead of inventing an answer.
+Rate-limited providers get a cooldown window that honours the retry hint the
+service returns, so a throttled lane never blocks a reply and the request waits
+for the free slot when that is short. Nothing is mocked or canned: if every
+provider fails, AIError is raised and the API reports the outage instead of
+inventing an answer.
 """
 from __future__ import annotations
 
@@ -72,6 +75,14 @@ class AIError(RuntimeError):
     """Raised when no AI provider could answer."""
 
 
+class RateLimited(AIError):
+    """Every free lane is throttled; ``retry_after`` tells the caller how long."""
+
+    def __init__(self, message: str, retry_after: float = 30.0):
+        super().__init__(message)
+        self.retry_after = max(float(retry_after), 1.0)
+
+
 # --------------------------------------------------------------------------- #
 # cooldown helpers
 # --------------------------------------------------------------------------- #
@@ -84,8 +95,15 @@ def _hot(provider: str) -> bool:
 
 
 def _retry_after(text: str, default: float) -> float:
-    match = re.search(r"(?:retry after|try again in)\D{0,12}(\d+(?:\.\d+)?)\s*s", text, re.I)
-    return float(match.group(1)) if match else default
+    """Honour the wait the provider asks for: JSON ``retry_after`` or prose."""
+    for pattern in (
+        r'"retry_after"\s*:\s*(\d+(?:\.\d+)?)',
+        r"(?:retry after|try again in)\D{0,12}(\d+(?:\.\d+)?)\s*s",
+    ):
+        match = re.search(pattern, text, re.I)
+        if match:
+            return float(match.group(1))
+    return default
 
 
 def groq_key() -> str:
@@ -97,18 +115,28 @@ def groq_key() -> str:
 # --------------------------------------------------------------------------- #
 def provider_status() -> dict[str, Any]:
     configured = (os.getenv("AI_MODEL") or "").strip()
-    model = configured or (_model_cache["ids"][0] if _model_cache["ids"] else LLM7_PREFERENCE[0])
-    fallbacks = ["pollinations", "pollinations-text"] + (["groq"] if groq_key() else [])
+    model = configured or "openai"
+    order = [(n, LANE_LABELS[n]) for n, _ in LANES if n != "groq" or groq_key()]
+    first_id, first_label = order[0]
     return {
         "keyless": True,
         "primary": {
-            "id": "llm7",
-            "label": "llm7.io (free, keyless)",
+            "id": first_id,
+            "label": first_label,
             "model": model,
             "free": True,
             "requires_api_key": False,
         },
-        "fallbacks": fallbacks,
+        "fallbacks": [n for n, _ in order[1:]],
+        "lanes": [
+            {
+                "id": n,
+                "label": label,
+                "cooling_for": round(max(0.0, _cooldowns.get(n, 0.0) - time.monotonic()), 1),
+                "last_latency": _lane_stats.get(n, {}).get("latency"),
+            }
+            for n, label in order
+        ],
         "cooldowns": {k: round(max(0.0, v - time.monotonic()), 1) for k, v in _cooldowns.items()},
         "groq_configured": bool(groq_key()),
         "ready": True,
@@ -278,10 +306,17 @@ async def _groq(messages: list[dict[str, str]], temperature: float) -> dict[str,
 # --------------------------------------------------------------------------- #
 # public entry point
 # --------------------------------------------------------------------------- #
+LANE_LABELS = {
+    "pollinations-text": "Pollinations.AI text lane (free, keyless)",
+    "llm7": "llm7.io (free, keyless)",
+    "pollinations": "Pollinations.AI OpenAI lane (free, keyless)",
+    "groq": "Groq (operator key)",
+}
+
 LANES = (
+    ("pollinations-text", _pollinations_text),
     ("llm7", _llm7),
     ("pollinations", _pollinations_openai),
-    ("pollinations-text", _pollinations_text),
     ("groq", _groq),
 )
 
@@ -410,7 +445,10 @@ async def complete(messages: list[dict[str, str]], temperature: float = 0.7, all
 
     cooling = [n for n, _ in LANES if _hot(n)]
     log.error("All AI providers failed. errors=%s cooling=%s", errors, cooling)
-    if cooling and not errors:
+    if cooling:
         wait = min(_cooldowns[n] - time.monotonic() for n in cooling)
-        raise AIError(f"The free AI service is rate limited. Please try again in about {max(int(wait), 1)}s.")
+        raise RateLimited(
+            f"The free AI service is rate limited. Please try again in about {max(int(wait), 1)}s.",
+            retry_after=max(wait, 1.0),
+        )
     raise AIError("The free AI service is temporarily unavailable. Please try again in a moment.")
