@@ -361,7 +361,7 @@ async def _race(messages: list[dict[str, str]], temperature: float, allow_wait: 
     if not queue:
         return None, errors
 
-    hedge = float(os.getenv("AI_HEDGE_DELAY", "6"))
+    hedge = float(os.getenv("AI_HEDGE_DELAY", "2"))
     deadline = time.monotonic() + (MAX_WAIT if allow_wait else TIMEOUT)
     running: dict[asyncio.Task, tuple[str, float]] = {}
 

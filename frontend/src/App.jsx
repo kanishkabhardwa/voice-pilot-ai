@@ -38,6 +38,11 @@ async function api(path, o = {}) {
   return data
 }
 
+/* WebSocket chat is opt-in (build with VITE_WS=1). The AppJet hosting proxy
+   refuses WS upgrades, so the default transport is the REST /chat endpoint and
+   users never see a failed socket in the console. */
+const WS_ENABLED = import.meta.env.VITE_WS === '1'
+
 /* Live chat over WebSocket, with a clear signal when only the socket failed
    so the caller can transparently retry over REST. */
 function askSocket(payload, timeoutMs = 90000) {
@@ -300,10 +305,14 @@ function Chat({ voice }) {
     setMsgs(m => [...m, { role: 'user', content: message }])
     try {
       let reply
-      try {
-        reply = await askSocket({ message, pilot, conversation_id: conv.current })
-      } catch (e) {
-        if (!e.connection) throw e
+      if (WS_ENABLED) {
+        try {
+          reply = await askSocket({ message, pilot, conversation_id: conv.current })
+        } catch (e) {
+          if (!e.connection) throw e
+          reply = await api('/chat', { method: 'POST', body: { message, pilot, conversation_id: conv.current } })
+        }
+      } else {
         reply = await api('/chat', { method: 'POST', body: { message, pilot, conversation_id: conv.current } })
       }
       if (!alive.current) return
@@ -387,6 +396,7 @@ function Chat({ voice }) {
       <div ref={end} />
     </div>
     {err && <div className="err">{err}</div>}
+    {state === 'processing' && <div className="muted" role="status">Asking the free AI lane… this can take up to ~45s while the shared lane is busy.</div>}
     <form className="bar" onSubmit={e => { e.preventDefault(); send(text) }}>
       <input value={text} onChange={e => setText(e.target.value)} placeholder="Type a message…" maxLength={4000} aria-label="Message" />
       <button type="button" className="btn" onClick={listen} disabled={!settings || state === 'listening'} title="Speak" aria-label="Speak">🎤</button>
