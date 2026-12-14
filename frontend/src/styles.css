@@ -16,4 +16,9 @@ input,select,textarea{background:#0f0f22;border:1px solid var(--line);color:var(
 .orb{width:120px;height:120px;border-radius:50%;margin:10px auto;background:radial-gradient(circle,var(--p),var(--b));box-shadow:0 0 40px var(--p);transition:.3s}
 .orb.listening{animation:pulse 1s infinite}.orb.processing{animation:spin 1s linear infinite;filter:hue-rotate(60deg);border-radius:40%}.orb.speaking{animation:pulse .5s infinite alternate;box-shadow:0 0 70px var(--b)}
 @keyframes pulse{50%{transform:scale(1.15)}}@keyframes spin{to{transform:rotate(360deg)}}
-@media(max-width:700px){.shell{grid-template-columns:1fr}.side{flex-direction:row;overflow:auto}}
+.badge{display:inline-block;margin:6px 0 0;padding:4px 10px;border-radius:999px;border:1px solid var(--line);background:#101026;color:var(--m);font-size:12px}
+.chathead{flex-wrap:wrap;gap:10px;margin-bottom:6px}
+.msg{overflow-wrap:anywhere}.msg code{background:#0f0f22;border:1px solid var(--line);border-radius:6px;padding:1px 5px;font-size:13px}
+.muted code{background:#0f0f22;border:1px solid var(--line);border-radius:6px;padding:1px 5px}
+.msg:empty{display:none}
+@media(max-width:700px){.shell{grid-template-columns:1fr}.side{flex-direction:row;overflow:auto}.side .btn{margin-top:0!important}.main{padding:16px}.chat{height:calc(100vh - 120px)}}

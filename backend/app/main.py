@@ -223,6 +223,23 @@ def ai_status():
     return provider_status()
 
 
+@api.post("/ai/test")
+async def ai_test(user=Depends(current_user)):
+    """Live one-shot provider check used by the Settings page."""
+    rate_limit(user.id, limit=5, window=60)
+    try:
+        result = await ai_complete(
+            [
+                {"role": "system", "content": "You are a concise assistant. Answer in one short sentence."},
+                {"role": "user", "content": "Say hello and name yourself in five words."},
+            ],
+            temperature=0.3,
+        )
+    except AIError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return result
+
+
 @api.post("/auth/register")
 def register(body: Reg, db=Depends(get_db)):
     email = body.email.lower().strip()
