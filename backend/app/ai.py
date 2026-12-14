@@ -321,8 +321,7 @@ async def complete(messages: list[dict[str, str]], temperature: float = 0.7, all
         return None
 
     result = await run_chain()
-    if not allow_wait:
-        rounds = 0
+    rounds = int(os.getenv("AI_WAIT_ROUNDS", "3")) if allow_wait else 0
     for _ in range(rounds):
         if result is not None:
             break
