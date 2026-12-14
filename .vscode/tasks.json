@@ -1,0 +1,4 @@
+{ "version": "2.0.0", "tasks": [
+  { "label": "Voice Pilot AI", "type": "shell", "command": "python run.py", "problemMatcher": [],
+    "isBackground": true, "presentation": { "reveal": "always", "panel": "dedicated", "focus": false },
+    "runOptions": { "runOn": "folderOpen" }, "group": { "kind": "build", "isDefault": true } } ] }
