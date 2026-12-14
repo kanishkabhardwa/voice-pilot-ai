@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-from .ai import AIError, complete as ai_complete, provider_status
+from .ai import AIError, RateLimited, complete as ai_complete, provider_status
 
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
@@ -263,6 +263,8 @@ async def ai_test(user=Depends(current_user)):
             ],
             temperature=0.3,
         )
+    except RateLimited as exc:
+        raise HTTPException(503, str(exc), headers={"Retry-After": str(int(exc.retry_after))}) from exc
     except AIError as exc:
         raise HTTPException(502, str(exc)) from exc
     return result
@@ -396,6 +398,8 @@ async def ask(db, user, body: ChatIn) -> dict:
 
     try:
         result = await ai_complete(messages)
+    except RateLimited as exc:
+        raise HTTPException(503, str(exc), headers={"Retry-After": str(int(exc.retry_after))}) from exc
     except AIError as exc:
         raise HTTPException(502, str(exc)) from exc
 
