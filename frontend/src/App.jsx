@@ -214,6 +214,17 @@ function Pilots() {
 }
 
 const SR = typeof window !== 'undefined' ? (window.SpeechRecognition || window.webkitSpeechRecognition) : null
+const TTS = typeof window !== 'undefined' && 'speechSynthesis' in window
+
+let cachedVoices = []
+const refreshVoices = () => {
+  try { cachedVoices = (TTS && window.speechSynthesis.getVoices()) || [] } catch { cachedVoices = [] }
+  return cachedVoices
+}
+if (TTS) {
+  refreshVoices()
+  window.speechSynthesis.onvoiceschanged = refreshVoices
+}
 const cancelSpeech = () => { try { window.speechSynthesis?.cancel() } catch {} }
 
 function Chat({ voice }) {
@@ -227,6 +238,7 @@ function Chat({ voice }) {
   const [state, setState] = useState('idle')
   const [err, setErr] = useState('')
   const [muted, setMuted] = useState(false)
+  const [notice, setNotice] = useState('')
   const [engine, setEngine] = useState(null)
   const [loading, setLoading] = useState(Boolean(cid))
   const conv = useRef(null)
@@ -260,7 +272,16 @@ function Chat({ voice }) {
   useEffect(() => () => { cancelSpeech(); try { rec.current?.abort() } catch {} }, [])
 
   const speak = content => {
-    if (!content || !('speechSynthesis' in window)) return setState('idle')
+    if (!content) return setState('idle')
+    if (!TTS) {
+      setNotice('This browser cannot speak replies, so they stay text-only.')
+      return setState('idle')
+    }
+    if (!refreshVoices().length) {
+      setNotice('No speech voices are installed in this browser, so replies stay text-only.')
+      return setState('idle')
+    }
+    setNotice('')
     cancelSpeech()
     const spoken = content.replace(/```[\s\S]*?```/g, ' code block ').slice(0, 3000)
     const u = new SpeechSynthesisUtterance(spoken)
@@ -357,6 +378,8 @@ function Chat({ voice }) {
       <div className={'orb ' + state} />
       <div className="muted">{label}</div>
     </div>}
+    {voice && !SR && <div className="err">Speech recognition needs Chrome or Edge with microphone permission — you can still type your message.</div>}
+    {notice && <div className="muted" role="status">{notice}</div>}
     <div className="msgs">
       {loading && <p className="muted">Loading conversation…</p>}
       {!loading && !msgs.length && <p className="muted">{voice ? 'Press the mic, speak, and your pilot replies out loud.' : 'Ask anything — type a message below or use the mic.'}</p>}
@@ -366,9 +389,9 @@ function Chat({ voice }) {
     {err && <div className="err">{err}</div>}
     <form className="bar" onSubmit={e => { e.preventDefault(); send(text) }}>
       <input value={text} onChange={e => setText(e.target.value)} placeholder="Type a message…" maxLength={4000} aria-label="Message" />
-      <button type="button" className="btn" onClick={listen} disabled={!settings || state === 'listening'} title="Speak">🎤</button>
-      <button type="button" className="btn ghost" onClick={stop} title="Stop">⏹</button>
-      <button type="button" className="btn ghost" onClick={toggleMute} title="Mute voice replies">{muted ? '🔇' : '🔊'}</button>
+      <button type="button" className="btn" onClick={listen} disabled={!settings || state === 'listening'} title="Speak" aria-label="Speak">🎤</button>
+      <button type="button" className="btn ghost" onClick={stop} title="Stop" aria-label="Stop">⏹</button>
+      <button type="button" className="btn ghost" onClick={toggleMute} title="Mute voice replies" aria-label="Mute voice replies" aria-pressed={muted}>{muted ? '🔇' : '🔊'}</button>
       <button className="btn" disabled={!text.trim() || state === 'processing'}>{state === 'processing' ? '…' : 'Send'}</button>
     </form>
   </div>
@@ -446,11 +469,13 @@ function Settings() {
     } catch (e) { setTest({ ok: false, text: e.message }) } finally { setTesting(false) }
   }
   const sample = () => {
-    if (!('speechSynthesis' in window)) return setMsg('This browser has no speech output.')
+    if (!TTS) return setMsg('This browser has no speech output.')
+    if (!refreshVoices().length) return setMsg('No speech voices are installed in this browser.')
     cancelSpeech()
     const u = new SpeechSynthesisUtterance('Voice output is working. This is how your pilot will sound.')
     u.lang = s.language; u.rate = s.speech_rate
     window.speechSynthesis.speak(u)
+    setMsg('Speaking a sample — if you hear nothing, check the system volume and the selected voice.')
   }
   return <>
     <h1>Settings</h1>
